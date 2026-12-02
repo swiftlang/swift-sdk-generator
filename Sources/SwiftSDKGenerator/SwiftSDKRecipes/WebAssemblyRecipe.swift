@@ -192,7 +192,8 @@ package struct WebAssemblyRecipe: SwiftSDKRecipe {
   ) async throws -> SwiftSDKProduct {
     let pathsConfiguration = generator.pathsConfiguration
     var hostTriples: [Triple]? = nil
-    if let targetSwiftLibPath = self.targetSwiftPackagePath?.appending("usr/lib") {
+    if let targetSwiftPackagePath = self.targetSwiftPackagePath {
+      let targetSwiftLibPath = targetSwiftPackagePath.appending("usr/lib")
       logger.info("Copying Swift binaries for the host triple...")
       if let hostSwiftPackage {
         hostTriples = hostSwiftPackage.triples
@@ -230,6 +231,7 @@ package struct WebAssemblyRecipe: SwiftSDKRecipe {
           to: pathsConfiguration.toolchainDirPath.appending("usr/lib")
         )
       }
+      try await self.copySwiftPlatformHeaders(from: targetSwiftPackagePath, generator: generator)
 
       let autolinkExtractPath = pathsConfiguration.toolchainBinDirPath.appending(
         "swift-autolink-extract"
@@ -308,5 +310,18 @@ package struct WebAssemblyRecipe: SwiftSDKRecipe {
         to: pathWithinSwiftSDK
       )
     }
+  }
+
+  /// Copy `usr/include/SwiftPlatform` of the target Swift package into the Swift SDK bundle.
+  func copySwiftPlatformHeaders(from targetSwiftPackagePath: FilePath, generator: SwiftSDKGenerator) async throws {
+    let swiftPlatformPath = targetSwiftPackagePath.appending("usr/include/SwiftPlatform")
+    guard await generator.doesDirectoryExist(at: swiftPlatformPath) else {
+      logger.debug("Skipping optional path usr/include/SwiftPlatform")
+      return
+    }
+    logger.info("Copying SwiftPlatform headers for the target triple into Swift SDK bundle...")
+    let includePath = generator.pathsConfiguration.toolchainDirPath.appending("usr/include")
+    try await generator.createDirectoryIfNeeded(at: includePath)
+    try await generator.copy(from: swiftPlatformPath, to: includePath.appending("SwiftPlatform"))
   }
 }
