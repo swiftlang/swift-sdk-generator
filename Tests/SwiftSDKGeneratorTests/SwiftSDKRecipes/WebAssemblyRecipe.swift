@@ -10,8 +10,12 @@
 //
 //===----------------------------------------------------------------------===//
 
+import Foundation
+import Helpers
 import Logging
 import XCTest
+
+import struct SystemPackage.FilePath
 
 @testable import SwiftSDKGenerator
 
@@ -214,5 +218,112 @@ final class WebAssemblyRecipeTests: XCTestCase {
     )
     // Should include the target we started with.
     XCTAssertNotNil(metadata.targetTriples[targetTriple.triple])
+  }
+
+  // MARK: - SwiftPlatform headers
+
+  /// Writes `contents` to `path` and creates the parent directories.
+  private func writeFile(_ contents: String, at path: FilePath) throws {
+    try FileManager.default.createDirectory(
+      atPath: path.removingLastComponent().string,
+      withIntermediateDirectories: true
+    )
+    try contents.write(toFile: path.string, atomically: true, encoding: .utf8)
+  }
+
+  private func readFile(at path: FilePath) throws -> String {
+    try String(contentsOfFile: path.string, encoding: .utf8)
+  }
+
+  private func fileExists(_ path: FilePath) -> Bool {
+    FileManager.default.fileExists(atPath: path.string)
+  }
+
+  /// Creates a generator and a fake target Swift package in a temporary directory, then calls
+  /// `copySwiftPlatformHeaders`.
+  private func copySwiftPlatformHeaders(
+    includesSwiftPlatform: Bool,
+    prepareToolchain: ((FilePath) throws -> Void)? = nil
+  ) async throws -> FilePath {
+    let tempRoot = FilePath(
+      FileManager.default.temporaryDirectory
+        .appendingPathComponent("swift-sdk-generator-wasm-recipe-tests")
+        .appendingPathComponent(UUID().uuidString)
+        .path
+    )
+    addTeardownBlock {
+      try? FileManager.default.removeItem(atPath: tempRoot.string)
+    }
+
+    let targetSwiftPackagePath = tempRoot.appending("target-toolchain")
+    // The Swift build installs other headers in `usr/include` too. The Swift SDK does not need them.
+    try writeFile("", at: targetSwiftPackagePath.appending("usr/include/swift/ExecutorImpl.h"))
+    if includesSwiftPlatform {
+      try writeFile(
+        "module SwiftPlatform { header \"SwiftPlatform.h\" }",
+        at: targetSwiftPackagePath.appending("usr/include/SwiftPlatform/module.modulemap")
+      )
+    }
+
+    let targetTriple = Triple("wasm32-unknown-wasip1")
+    let recipe = createRecipe(targetTriple: targetTriple)
+    let generator = try await SwiftSDKGenerator(
+      bundleVersion: "0.0.1",
+      targetTriple: targetTriple,
+      artifactID: recipe.defaultArtifactID,
+      sourceRoot: tempRoot.appending("source-root"),
+      isIncremental: false,
+      isVerbose: false,
+      logger: logger
+    )
+    let toolchainDirPath = await generator.pathsConfiguration.toolchainDirPath
+    try prepareToolchain?(toolchainDirPath)
+
+    try await recipe.copySwiftPlatformHeaders(from: targetSwiftPackagePath, generator: generator)
+    return toolchainDirPath
+  }
+
+  /// `SwiftPlatform` is copied, so that the `extern module SwiftPlatform` declaration in
+  /// `usr/lib/swift/module.modulemap` resolves. Other target headers are not copied.
+  func testCopiesSwiftPlatformHeaders() async throws {
+    let toolchainDirPath = try await copySwiftPlatformHeaders(includesSwiftPlatform: true)
+    XCTAssertEqual(
+      try readFile(at: toolchainDirPath.appending("usr/include/SwiftPlatform/module.modulemap")),
+      "module SwiftPlatform { header \"SwiftPlatform.h\" }"
+    )
+    XCTAssertFalse(fileExists(toolchainDirPath.appending("usr/include/swift/ExecutorImpl.h")))
+  }
+
+  /// A target Swift package without `usr/include/SwiftPlatform` is not an error.
+  func testSkipsMissingSwiftPlatformHeaders() async throws {
+    let toolchainDirPath = try await copySwiftPlatformHeaders(includesSwiftPlatform: false)
+    XCTAssertFalse(fileExists(toolchainDirPath.appending("usr/include")))
+  }
+
+  /// Headers that are already in `usr/include` (for example from a host toolchain) stay.
+  func testKeepsExistingHeaders() async throws {
+    let toolchainDirPath = try await copySwiftPlatformHeaders(includesSwiftPlatform: true) {
+      try self.writeFile("host", at: $0.appending("usr/include/swift/host.h"))
+    }
+    XCTAssertEqual(try readFile(at: toolchainDirPath.appending("usr/include/swift/host.h")), "host")
+    XCTAssertEqual(
+      try readFile(at: toolchainDirPath.appending("usr/include/SwiftPlatform/module.modulemap")),
+      "module SwiftPlatform { header \"SwiftPlatform.h\" }"
+    )
+    XCTAssertFalse(fileExists(toolchainDirPath.appending("usr/include/swift/ExecutorImpl.h")))
+  }
+
+  /// The target `SwiftPlatform` replaces an existing one, because the target module maps refer to
+  /// it. The copy does not nest one `SwiftPlatform` directory in the other.
+  func testReplacesExistingSwiftPlatformHeaders() async throws {
+    let toolchainDirPath = try await copySwiftPlatformHeaders(includesSwiftPlatform: true) {
+      try self.writeFile("old", at: $0.appending("usr/include/SwiftPlatform/Old.h"))
+    }
+    XCTAssertEqual(
+      try readFile(at: toolchainDirPath.appending("usr/include/SwiftPlatform/module.modulemap")),
+      "module SwiftPlatform { header \"SwiftPlatform.h\" }"
+    )
+    XCTAssertFalse(fileExists(toolchainDirPath.appending("usr/include/SwiftPlatform/Old.h")))
+    XCTAssertFalse(fileExists(toolchainDirPath.appending("usr/include/SwiftPlatform/SwiftPlatform")))
   }
 }
