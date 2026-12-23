@@ -35,6 +35,27 @@ extension Triple.Arch {
 
 extension SwiftSDKGenerator {
   package func run(recipe: some SwiftSDKRecipe) async throws {
+    let sdkRoot = pathsConfiguration.swiftSDKRootPath
+    let directories = [sdkRoot, sdkRoot.removingLastComponent(), pathsConfiguration.artifactBundlePath]
+    let newDirectories = directories.prefix { !doesFileExist(at: $0) }
+
+    do {
+      try await generateBundle(recipe: recipe)
+    } catch {
+      do {
+        for directory in newDirectories where doesDirectoryExist(at: directory) {
+          // Other targets and SDKs may share the artifact and bundle directories.
+          if directory != sdkRoot, try !contentsOfDirectory(at: directory).isEmpty { break }
+          try removeRecursively(at: directory)
+        }
+      } catch {
+        logger.warning("Failed to clean up incomplete SDK at \(sdkRoot): \(error)")
+      }
+      throw error
+    }
+  }
+
+  private func generateBundle(recipe: some SwiftSDKRecipe) async throws {
     try await withQueryEngine(OSFileSystem(), self.logger, cacheLocation: self.engineCachePath) {
       engine in
       let httpClientType: HTTPClientProtocol.Type

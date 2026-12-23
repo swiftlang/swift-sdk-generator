@@ -10,6 +10,8 @@
 //
 //===----------------------------------------------------------------------===//
 
+import Foundation
+import Helpers
 import Logging
 import SystemPackage
 import XCTest
@@ -77,6 +79,67 @@ final class BundleLayoutTests: XCTestCase {
       ["Bundles", "legacy-id.artifactbundle", "legacy-id", "wasm32-unknown-wasip1"],
       "Expected swiftSDKRootPath to nest artifactID under itself when bundleName is omitted"
     )
+  }
+
+  private struct FailingRecipe: SwiftSDKRecipe {
+    struct Failure: Error {}
+    let logger: Logger
+    let defaultArtifactID = "incomplete"
+
+    func applyPlatformOptions(
+      metadata: inout SwiftSDKMetadataV4,
+      paths: PathsConfiguration,
+      targetTriple: Triple,
+      isForEmbeddedSwift: Bool
+    ) {}
+
+    func makeSwiftSDK(
+      generator: SwiftSDKGenerator,
+      engine: QueryEngine,
+      httpClient: some HTTPClientProtocol
+    ) async throws -> SwiftSDKProduct {
+      try await generator.createDirectoryIfNeeded(at: generator.pathsConfiguration.swiftSDKRootPath)
+      throw Failure()
+    }
+  }
+
+  func testFailedGenerationRemovesOnlyNewOutput() async throws {
+    let files = FileManager.default
+    try await files.withTemporaryDirectory(logger: logger) { root in
+      let recipe = FailingRecipe(logger: logger)
+      let sdk = try await SwiftSDKGenerator(
+        bundleVersion: "0.0.1",
+        targetTriple: Triple("wasm32-unknown-wasip1"),
+        artifactID: recipe.defaultArtifactID,
+        bundleName: "shared",
+        sourceRoot: FilePath(root.path),
+        isIncremental: true,
+        isVerbose: false,
+        logger: logger
+      )
+      let paths = await sdk.pathsConfiguration
+      let bundle = paths.artifactBundlePath
+      let existing = bundle.appending("other-sdk")
+
+      func expectFailure() async throws {
+        do {
+          try await sdk.run(recipe: recipe)
+          XCTFail("Expected the recipe to fail")
+        } catch is FailingRecipe.Failure {}
+      }
+
+      try await expectFailure()
+      XCTAssertFalse(files.fileExists(atPath: bundle.string))
+
+      try await sdk.createDirectoryIfNeeded(at: existing)
+      try await expectFailure()
+      XCTAssertTrue(files.fileExists(atPath: existing.string))
+      XCTAssertFalse(files.fileExists(atPath: bundle.appending(recipe.defaultArtifactID).string))
+
+      try await sdk.createDirectoryIfNeeded(at: paths.swiftSDKRootPath)
+      try await expectFailure()
+      XCTAssertTrue(files.fileExists(atPath: paths.swiftSDKRootPath.string))
+    }
   }
 
   // MARK: - Bundle name validation
