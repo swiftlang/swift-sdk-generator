@@ -37,6 +37,8 @@ struct DownloadArtifactQuery: Query {
     for try await progress in stream {
       report(progress: progress, for: self.artifact)
     }
+    // A cancelled stream ends without throwing. Don't let the engine cache a partial file.
+    try Task.checkCancellation()
     return self.artifact.localPath
   }
 
